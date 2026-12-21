@@ -151,3 +151,8 @@ __marimo__/
 # Dataset and script outputs (never committed)
 data/
 outputs/
+
+# Phase 2
+Phase2/external_data/
+Phase2/runs/**/*.pt
+Phase2/runs/**/*.npz
