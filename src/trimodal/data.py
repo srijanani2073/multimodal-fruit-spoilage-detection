@@ -149,6 +149,11 @@ class TrajectoryDataset(Dataset):
         self.trajectories = self._build(read_manifest(paths.manifest, split), index, gas_stats)
 
     @classmethod
+    def from_rows(cls, rows: list[dict], name: str, image_index: dict, gas_norm=None) -> "TrajectoryDataset":
+        """Trajectories built from given manifest rows (rows of one specimen in several splits form one trajectory)."""
+        return cls(None, name, trajectories=cls._build(rows, image_index, load_gas_norm(gas_norm)))
+
+    @classmethod
     def concat(cls, *datasets: "TrajectoryDataset") -> "TrajectoryDataset":
         """Trajectory lists side by side (a produce's train and val days stay separate trajectories)."""
         return cls(None, "+".join(d.split for d in datasets), trajectories=[t for d in datasets for t in d.trajectories])
@@ -322,8 +327,52 @@ def make_loaders(paths: Paths, batch_size: int = 4, augment_copies: int = 1, num
     }
 
 
-def seed_everything(seed: int) -> None:
+def specimens(paths: Paths) -> list[tuple[str, str]]:
+    """The 12 TR-6 specimens as (fruit, label), in a fixed order."""
+    return sorted({(r["fruit"], r["label"]) for r in read_manifest(paths.manifest)})
+
+
+def make_loso_loaders(paths: Paths, held_out: tuple[str, str], batch_size: int = 4, augment_copies: int = 1,
+                      image_index: Optional[dict] = None, num_workers: int = 0) -> dict:
+    """Leave-one-specimen-out round with the same keys as ``make_loaders``.
+
+    train: the other 11 specimens' train and test days; val (epoch selection): their val days;
+    calib (threshold): train + val; test: every day of the held-out specimen, as one trajectory.
+    """
+    index = image_index if image_index is not None else build_image_index(paths.data_root)
+    rows = read_manifest(paths.manifest)
+    key = lambda r: (r["fruit"], r["label"])
+    split = lambda r: r.get("split", "").strip().lower()
+    others = [r for r in rows if key(r) != tuple(held_out)]
+    gas = getattr(paths, "gas_norm", None)
+    ds = {
+        "train": TrajectoryDataset.from_rows([r for r in others if split(r) in ("train", "test")], "loso_train", index, gas),
+        "val": TrajectoryDataset.from_rows([r for r in others if split(r) == "val"], "loso_val", index, gas),
+        "test": TrajectoryDataset.from_rows([r for r in rows if key(r) == tuple(held_out)], "loso_test", index, gas),
+    }
+    if len(ds["test"]) != 1:
+        raise ValueError(f"held-out specimen {held_out} gave {len(ds['test'])} trajectories")
+    ds["calib"] = TrajectoryDataset.concat(ds["train"], ds["val"])
+    aug = AugmentedDataset(ds["train"], augment_copies)
+
+    def plain(d):
+        return DataLoader(d, batch_size=batch_size, shuffle=False, collate_fn=collate, num_workers=num_workers)
+
+    return {
+        "datasets": ds,
+        "train": DataLoader(aug, batch_size=batch_size, sampler=balanced_sampler(aug), collate_fn=collate,
+                            num_workers=num_workers),
+        "train_plain": plain(ds["train"]), "val": plain(ds["val"]), "test": plain(ds["test"]),
+        "calib": plain(ds["calib"]),
+    }
+
+
+def seed_everything(seed: int, deterministic: bool = False) -> None:
     import numpy as np
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    if deterministic:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True

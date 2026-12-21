@@ -114,7 +114,7 @@ def train_one_seed(variant: str, seed: int, loaders: dict, cfg: TrainConfig, run
     to the validation set, so validation data never chooses its own threshold.
     Writes ``model_state.pt`` and ``history.json`` into ``run_dir``.
     """
-    seed_everything(seed)
+    seed_everything(seed, getattr(cfg, "deterministic", False))
     run_dir.mkdir(parents=True, exist_ok=True)
     model = TrimodalModel(variant, d_model=cfg.d_model, dropout=cfg.dropout, pretrained=cfg.pretrained,
                           stochastic_depth=cfg.stochastic_depth).to(device)
@@ -182,3 +182,25 @@ def train_one_seed(variant: str, seed: int, loaders: dict, cfg: TrainConfig, run
     with open(run_dir / "summary.json", "w") as f:
         json.dump(summary, f, indent=2)
     return summary
+
+
+def train_seeds(variant: str, seeds, loaders: dict, cfg: TrainConfig, root: Path, device: str,
+                log: Callable[[str], None] = print) -> list[dict]:
+    """Train each seed into ``root/seed_<k>``; seeds that already have a checkpoint and summary are skipped,
+    so an interrupted run resumes where it stopped."""
+    import gc
+    out = []
+    for seed in seeds:
+        run_dir = Path(root) / f"seed_{seed}"
+        done = run_dir / "summary.json"
+        if (run_dir / "model_state.pt").exists() and done.exists():
+            out.append(json.loads(done.read_text()))
+            continue
+        s = train_one_seed(variant, seed, loaders, cfg, run_dir, device, log=lambda *_: None)
+        log(f"{variant:<13} seed {seed}  best epoch {s['best_epoch']:2d}  val F1 {s['best_val_f1']:.3f}  "
+            f"{s['minutes']:.1f} min  -> {run_dir}")
+        out.append(s)
+        gc.collect()
+        if device == "mps":
+            torch.mps.empty_cache()
+    return out

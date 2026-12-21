@@ -270,3 +270,47 @@ def test_external_index_tiers_and_dataset(tmp_path):
     with torch.no_grad():
         out = model(batch, return_features=True)
     assert out["H_T"].shape == (len(ds), 64)
+
+
+def test_matched_baseline_variants(synthetic):
+    from trimodal.config import VARIANTS
+    paths, loaders = synthetic
+    batch = next(iter(loaders["test"]))
+    for name, mods in (("rgb", ("rgb",)), ("thermal", ("ir",)), ("gas", ("gas",)), ("thermal_gas", ("ir", "gas"))):
+        assert VARIANTS[name]["modalities"] == mods
+        torch.manual_seed(0)
+        m = TrimodalModel(name, pretrained=False).eval()
+        with torch.no_grad():
+            out = m(batch, return_features=True)
+        for k, key in (("rgb", "emb_rgb"), ("ir", "emb_ir"), ("gas", "emb_gas")):
+            assert (out[key].abs().sum() == 0) == (k not in mods), (name, k)
+        changed = dict(batch); changed["rgb_seq"] = torch.randn_like(batch["rgb_seq"])
+        with torch.no_grad():
+            out2 = m(changed)
+        assert torch.allclose(out["cls_logits"], out2["cls_logits"]) == ("rgb" not in mods)
+
+
+def test_loso_loaders(synthetic):
+    from trimodal.data import make_loso_loaders, specimens
+    paths, _ = synthetic
+    spec = specimens(paths)
+    assert len(spec) == 12
+    held = spec[3]
+    lo = make_loso_loaders(paths, held)
+    ds = lo["datasets"]
+    assert len(ds["test"]) == 1 and (ds["test"].trajectories[0]["fruit"], ) == (held[0],)
+    keys = {(t["fruit"], t["label"]) for s in ("train", "val") for t in ds[s].trajectories}
+    from trimodal.config import LABELS
+    assert (held[0], LABELS[held[1]]) not in keys and len(ds["train"]) == 11
+    assert ds["test"].n_days() > max(len(t["days"]) for t in ds["val"].trajectories)
+
+
+def test_calibration_stats():
+    from trimodal.stats import expected_calibration_error, brier_score, paired_bootstrap_auc, bootstrap_auc_ci
+    y = np.array([0, 0, 1, 1, 0, 1, 1, 0])
+    p = np.array([0.1, 0.2, 0.9, 0.8, 0.3, 0.7, 0.6, 0.4])
+    assert expected_calibration_error(y, p) < 0.35 and brier_score(y, p) < 0.1
+    assert expected_calibration_error(y, 1 - p) > 0.5
+    r = paired_bootstrap_auc(y, p, 1 - p, n_boot=500)
+    assert r["delta_auc"] == 1.0 and r["p_value"] < 0.05
+    assert bootstrap_auc_ci(y, p, n_boot=200)["auc"] == 1.0

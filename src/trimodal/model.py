@@ -288,8 +288,10 @@ class TrimodalModel(nn.Module):
                  stochastic_depth: bool = True, fusion_pooling: str = "all"):
         super().__init__()
         cfg = VARIANTS[variant] if isinstance(variant, str) else dict(variant)
+        self.d_model = d_model
         self.variant = cfg
         self.fusion_type = cfg["fusion"]
+        self.modalities = tuple(cfg.get("modalities", ("rgb", "ir", "gas")))
 
         self.rgb_encoder = VisualEncoder(rgb_backbone, cfg["use_cbam"], pretrained, stochastic_depth=stochastic_depth)
         self.ir_encoder = VisualEncoder(ir_backbone, cfg["use_cbam"], pretrained, stochastic_depth=stochastic_depth)
@@ -349,9 +351,18 @@ class TrimodalModel(nn.Module):
         B, T = rgb_av.shape
         rows = torch.arange(B, device=device)
 
-        emb_rgb = self.rgb_proj(self.rgb_encoder(b["rgb_seq"]))
-        emb_ir = self.ir_proj(self.ir_encoder(b["ir_seq"]))
-        emb_gas = self.gas_proj(self.gas_encoder(b["gas_seq"], gas_mask, b["gas_delta"], pad_mask))
+        mods = self.modalities
+        if "rgb" not in mods:
+            rgb_av = torch.zeros_like(rgb_av)
+        if "ir" not in mods:
+            ir_av = torch.zeros_like(ir_av)
+        if "gas" not in mods:
+            gas_mask = torch.zeros_like(gas_mask)
+        zeros = lambda: b["gas_seq"].new_zeros(B, T, self.d_model)
+        emb_rgb = self.rgb_proj(self.rgb_encoder(b["rgb_seq"])) if "rgb" in mods else zeros()
+        emb_ir = self.ir_proj(self.ir_encoder(b["ir_seq"])) if "ir" in mods else zeros()
+        emb_gas = (self.gas_proj(self.gas_encoder(b["gas_seq"], gas_mask, b["gas_delta"], pad_mask))
+                   if "gas" in mods else zeros())
         rgb = emb_rgb * rgb_av.unsqueeze(-1).float()
         ir = emb_ir * ir_av.unsqueeze(-1).float()
         gas = emb_gas * gas_mask.unsqueeze(-1)

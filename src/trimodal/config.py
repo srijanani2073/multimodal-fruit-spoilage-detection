@@ -85,6 +85,7 @@ class TrainConfig:
     # scripts/train.py switches both:
     slow_backbones: str = "ir"        # "ir": only the thermal backbone at the lower rate; "both": sRGB too
     stochastic_depth: bool = True     # False: backbones built with stochastic_depth_prob=0
+    deterministic: bool = False       # Phase 2: deterministic algorithms where the backend supports them
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -101,6 +102,14 @@ VARIANTS: dict[str, dict] = {
     "late_fusion": dict(fusion="late", use_cbam=False, use_cross_attn=False, temporal="lstm", gas="mean"),
 }
 
+# Phase 2 matched baselines (C1): the full architecture with some sensors never available. The excluded
+# sensors' flags are always 0 and their encoders are not run.
+_FULL = VARIANTS["full"]
+for _name, _mods in {"rgb": ("rgb",), "thermal": ("ir",), "gas": ("gas",), "rgb_thermal": ("rgb", "ir"),
+                     "rgb_gas": ("rgb", "gas"), "thermal_gas": ("ir", "gas")}.items():
+    VARIANTS[_name] = dict(_FULL, modalities=_mods)
+MODALITIES = ("rgb", "ir", "gas")
+
 VARIANT_LABELS = {
     "full": "Full model",
     "no_cbam": "No CBAM",
@@ -109,6 +118,8 @@ VARIANT_LABELS = {
     "mean_impute": "Mean imputation instead of GRU-D",
     "early_fusion": "Early fusion baseline",
     "late_fusion": "Late fusion baseline",
+    "rgb": "sRGB only", "thermal": "Thermal only", "gas": "Gas only",
+    "rgb_thermal": "sRGB + thermal", "rgb_gas": "sRGB + gas", "thermal_gas": "Thermal + gas",
 }
 
 
