@@ -45,7 +45,7 @@ REGISTRY = {
     "organic": {
         "title": "Thermal and visible database of organic and non-organic fruits and vegetables",
         "authors": "Mashayekhpour, Baleghi, Pazhoolideh (2024)", "doi": "10.17632/pwzk7dj5wf.1",
-        "licence": "see dataset page", "modalities": ["rgb", "thermal"],
+        "licence": "CC BY 4.0", "modalities": ["rgb", "thermal"],
         "capture": "iPhone 12 Pro 4032x3024; Dali-tech T4/T8 640x480",
         "use": "new produce, both cameras",
     },
