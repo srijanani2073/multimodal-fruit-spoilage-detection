@@ -259,6 +259,7 @@ def test_external_index_tiers_and_dataset(tmp_path):
     assert X.cache_resized({p for s in samples for p in (s["rgb"], s["ir"]) if p}, root, cache) > 0
     some_tr6 = str(X.cache_path(cache, samples[0]["rgb"]))
     controls = X.make_controls(2, [{"rgb": some_tr6, "ir": some_tr6, "fruit": "Banana"}])
+    assert sum(c["condition"] == "blocked" for c in controls) == 2
     ds = X.OODDayDataset(samples + controls, cache)
     batch = collate([ds[i] for i in range(len(ds))])
     assert batch["rgb_seq"].shape == (len(ds), 1, 3, 224, 224)

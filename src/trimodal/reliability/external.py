@@ -236,8 +236,11 @@ def make_controls(n_per_kind: int, tr6_days: list[dict], seed: int = 2026) -> li
     rng = random.Random(f"{seed}-controls")
     out = []
     for kind in CONTROLS:
-        days = rng.sample(tr6_days, min(n_per_kind, len(tr6_days))) if kind == "blocked" else \
-            [{"rgb": None, "ir": None, "fruit": None}] * n_per_kind
+        if kind == "blocked":
+            order = rng.sample(tr6_days, len(tr6_days))
+            days = [order[i % len(order)] for i in range(n_per_kind)]   # each day reused with a new block position
+        else:
+            days = [{"rgb": None, "ir": None, "fruit": None}] * n_per_kind
         for i, d in enumerate(days):
             out.append({"sample_id": f"{kind}_{i:04d}", "tier": "far_ood", "dataset": "control", "produce": d["fruit"],
                         "condition": kind, "day": None, "maturity": "unknown", "label": None,
