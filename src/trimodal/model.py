@@ -176,14 +176,25 @@ class GasMeanImpute(nn.Module):
 class CrossModalFusion(nn.Module):
     """Per-day fusion of the three modality tokens.
 
-    With ``use_cross_attn`` the tokens attend to each other; missing modalities are excluded from the
-    keys and from the average, and a day with nothing observed falls back to attending over all three.
-    Without it, the tokens are concatenated and projected.
+    With ``use_cross_attn`` the tokens attend to each other and missing modalities are excluded from the
+    attention keys (a day with nothing observed attends over all three). The attended tokens are then
+    pooled in one of two ways:
+
+    - ``pooling="all"`` (default): mean over all three tokens, missing ones included. This is what every
+      Phase 1 checkpoint was trained and evaluated with (notebook 04 as run on 27 Aug 2026).
+    - ``pooling="available"``: mean over the available tokens only. This is the 24 Sep 2026 edit
+      ("unavail ask fix"), which was saved in the notebooks but never used to train the reported models.
+
+    Without ``use_cross_attn`` the tokens are concatenated and projected.
     """
 
-    def __init__(self, d_model: int = 64, num_heads: int = 4, dropout: float = 0.1, use_cross_attn: bool = True):
+    def __init__(self, d_model: int = 64, num_heads: int = 4, dropout: float = 0.1, use_cross_attn: bool = True,
+                 pooling: str = "all"):
         super().__init__()
+        if pooling not in ("all", "available"):
+            raise ValueError(f"pooling must be 'all' or 'available', got {pooling!r}")
         self.use_cross_attn = use_cross_attn
+        self.pooling = pooling
         if use_cross_attn:
             self.attn = nn.MultiheadAttention(d_model, num_heads, dropout=dropout, batch_first=True)
             self.norm = nn.LayerNorm(d_model)
@@ -204,6 +215,8 @@ class CrossModalFusion(nn.Module):
         attended, weights = self.attn(tokens, tokens, tokens, key_padding_mask=kpm,
                                       need_weights=True, average_attn_weights=True)
         out = self.norm(tokens + attended)
+        if self.pooling == "all":
+            return out.mean(dim=1), weights
         a = avail.unsqueeze(-1).float()
         return (out * a).sum(dim=1) / a.sum(dim=1).clamp(min=1.0), weights
 
@@ -272,7 +285,7 @@ class TrimodalModel(nn.Module):
     def __init__(self, variant: str | dict = "full", d_model: int = 64, dropout: float = 0.5,
                  gas_hidden: int = 64, num_heads: int = 4, temporal_layers: int = 2, pretrained: bool = True,
                  rgb_backbone: str = "convnext_tiny", ir_backbone: str = "efficientnet_b0",
-                 stochastic_depth: bool = True):
+                 stochastic_depth: bool = True, fusion_pooling: str = "all"):
         super().__init__()
         cfg = VARIANTS[variant] if isinstance(variant, str) else dict(variant)
         self.variant = cfg
@@ -292,7 +305,7 @@ class TrimodalModel(nn.Module):
             return TemporalLSTM(d_model)
 
         if self.fusion_type == "intermediate":
-            self.fusion = CrossModalFusion(d_model, num_heads, dropout, cfg["use_cross_attn"])
+            self.fusion = CrossModalFusion(d_model, num_heads, dropout, cfg["use_cross_attn"], fusion_pooling)
             self.temporal = temporal()
             self.cls_head, self.reg_head = _heads(d_model, dropout)
         elif self.fusion_type == "early":

@@ -108,3 +108,56 @@ def test_stats():
     bh = benjamini_hochberg([0.01, 0.04, 0.03, 0.5])
     assert [x["significant"] for x in bh] == [True, False, False, False]
     assert np.allclose([x["p_adj"] for x in bh], [0.04, 0.16 / 3, 0.16 / 3, 0.5])
+
+
+# --- Phase 2 reproduction fixes -------------------------------------------------------------------
+def _notebook04_fusion_reference(fusion, rgb, ir, gas, rgb_av, ir_av, gas_av):
+    """CrossModalFusion.forward exactly as it ran in notebook 04 on 27 Aug 2026 (commit 23b6a75)."""
+    tokens = torch.stack([rgb, ir, gas], dim=1)
+    avail = torch.stack([rgb_av, ir_av, gas_av], dim=1)
+    kpm = ~avail
+    fully_missing = kpm.all(dim=1)
+    if fully_missing.any():
+        kpm = kpm.clone()
+        kpm[fully_missing] = False
+    attended, _ = fusion.attn(tokens, tokens, tokens, key_padding_mask=kpm,
+                              need_weights=True, average_attn_weights=True)
+    return fusion.norm(tokens + attended).mean(dim=1)
+
+
+def test_fusion_pooling_matches_notebook04():
+    from trimodal.model import CrossModalFusion
+    torch.manual_seed(0)
+    fusion = CrossModalFusion(64, 4, 0.1, True).eval()
+    assert fusion.pooling == "all"
+    B = 6
+    x = [torch.randn(B, 64) for _ in range(3)]
+    av = [torch.tensor([1, 1, 0, 1, 0, 0], dtype=torch.bool), torch.tensor([1, 0, 1, 1, 0, 0], dtype=torch.bool),
+          torch.tensor([1, 1, 1, 0, 1, 0], dtype=torch.bool)]
+    with torch.no_grad():
+        ours, _ = fusion(*x, *av)
+        ref = _notebook04_fusion_reference(fusion, *x, *av)
+        fusion.pooling = "available"
+        masked, _ = fusion(*x, *av)
+    assert torch.allclose(ours, ref, atol=1e-6)
+    full = torch.stack(av).all(dim=0)
+    assert torch.allclose(masked[full], ours[full], atol=1e-6)      # identical when nothing is missing
+    assert not torch.allclose(masked[~full], ours[~full], atol=1e-4)  # differ when something is
+
+
+def test_gas_normalisation():
+    from trimodal.data import normalize_gas
+    stats = {"Banana": {"morning": {"mean_ppm": {"mean": 10.0, "std": 2.0}, "std_ppm": {"mean": 1.0, "std": 0.5},
+                                    "left_ppm": {"mean": 9.0, "std": 3.0}, "right_ppm": {"mean": 11.0, "std": 1.0}}}}
+    assert normalize_gas(stats, "Banana", "morning", 12.0, 2.0, 12.0, 10.0) == (1.0, 2.0, 1.0, -1.0)
+    assert normalize_gas(stats, "Mango", "morning", 12.0, 2.0, 12.0, 10.0) == (12.0, 2.0, 12.0, 10.0)
+    assert normalize_gas(None, "Banana", "morning", 12.0, 2.0, 12.0, 10.0) == (12.0, 2.0, 12.0, 10.0)
+
+
+def test_repo_gas_norm_stats_are_real():
+    """The stats the reported models were trained with (27 Aug 2026), not the identity file of 18 Sep."""
+    import json
+    from trimodal.config import DEFAULT_GAS_NORM
+    stats = json.load(open(DEFAULT_GAS_NORM))["stats"]
+    assert all(v["n"] > 0 for fruit in stats.values() for v in fruit.values())
+    assert stats["Banana"]["morning"]["mean_ppm"]["mean"] != 0.0

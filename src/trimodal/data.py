@@ -3,12 +3,15 @@
 Ported from notebook 04 (``TrimodalDataset`` + ``DayLevelSequenceDataset``).
 For every (produce, label, day) the first available sRGB image and the first
 available thermal image of the day are used, and the gas vector is the mean of
-the day's available session readings. Days of one (produce, label) form a
+the day's available session readings, each normalised per produce and
+session with the training-split statistics in ``gas_norm_stats.json``
+(as notebook 04 did). Days of one (produce, label) form a
 trajectory whose label and regression target are those of its last day.
 """
 from __future__ import annotations
 
 import csv
+import json
 import random
 import re
 from collections import defaultdict
@@ -97,6 +100,27 @@ def build_image_index(data_root: Path) -> dict:
     return index
 
 
+def load_gas_norm(path) -> Optional[dict]:
+    """{fruit: {session: {key: {'mean', 'std'}}}} from ``gas_norm_stats.json``; None for no normalisation."""
+    if path is None:
+        return None
+    with open(path) as f:
+        return json.load(f)["stats"]
+
+
+def normalize_gas(stats: Optional[dict], fruit: str, session: str, mean_ppm: float, std_ppm: float,
+                  left_ppm: float, right_ppm: float) -> tuple:
+    """Notebook 04's ``TrimodalDataset._normalize_gas``: z-score each reading with its produce/session stats."""
+    if stats is None:
+        return mean_ppm, std_ppm, left_ppm, right_ppm
+    s = stats.get(fruit, {}).get(session, {})
+
+    def z(val, key):
+        st = s.get(key, {"mean": 0.0, "std": 1.0})
+        return (val - st["mean"]) / st["std"]
+    return z(mean_ppm, "mean_ppm"), z(std_ppm, "std_ppm"), z(left_ppm, "left_ppm"), z(right_ppm, "right_ppm")
+
+
 def read_manifest(manifest: Path, split: Optional[str] = None) -> list[dict]:
     with open(manifest, newline="") as f:
         rows = list(csv.DictReader(f))
@@ -121,7 +145,8 @@ class TrajectoryDataset(Dataset):
             return
         self.split = split
         index = image_index if image_index is not None else build_image_index(paths.data_root)
-        self.trajectories = self._build(read_manifest(paths.manifest, split), index)
+        gas_stats = load_gas_norm(getattr(paths, "gas_norm", None))
+        self.trajectories = self._build(read_manifest(paths.manifest, split), index, gas_stats)
 
     @classmethod
     def concat(cls, *datasets: "TrajectoryDataset") -> "TrajectoryDataset":
@@ -129,7 +154,7 @@ class TrajectoryDataset(Dataset):
         return cls(None, "+".join(d.split for d in datasets), trajectories=[t for d in datasets for t in d.trajectories])
 
     @staticmethod
-    def _build(rows: list[dict], index: dict) -> list[dict]:
+    def _build(rows: list[dict], index: dict, gas_stats: Optional[dict] = None) -> list[dict]:
         day_groups: dict = defaultdict(list)
         for row in rows:
             fruit, label = row["fruit"], row["label"]
@@ -143,6 +168,7 @@ class TrajectoryDataset(Dataset):
                 if gas:
                     m, sd = _float(row.get(f"methane_{session}_ppm")), _float(row.get(f"methane_{session}_std"))
                     left, right = _float(row.get(f"methane_{session}_left")), _float(row.get(f"methane_{session}_right"))
+                    m, sd, left, right = normalize_gas(gas_stats, fruit, session, m, sd, left, right)
                     gas_vec = [m, sd, left, right, abs(left - right), si / 2.0]
                 else:
                     gas_vec = None

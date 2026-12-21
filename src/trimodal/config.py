@@ -6,6 +6,7 @@ variable, then a default inside the repository:
     TR6_ROOT        folder containing the TR-6 dataset (``Classified/``, ``Normal/``)
     TR6_MANIFEST    master manifest CSV with the train / val / test split
     TRIMODAL_OUT    where trained checkpoints and results are written
+    TR6_GAS_NORM    per-produce, per-session gas normalisation statistics (training split only)
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA_ROOT = REPO_ROOT / "data" / "TR-6"
 DEFAULT_MANIFEST = REPO_ROOT / "Code" / "Manifest" / "manifests" / "master_manifest.csv"
 DEFAULT_OUT = REPO_ROOT / "outputs"
+DEFAULT_GAS_NORM = REPO_ROOT / "Code" / "Manifest" / "GasNorm" / "gas_norm_stats.json"
 
 FRUITS = ["Banana", "Carrot", "Guava", "Indian_Gooseberry", "Mango", "Tomato"]
 SESSIONS = ["morning", "afternoon", "evening"]
@@ -34,10 +36,11 @@ class Paths:
     data_root: Path
     manifest: Path
     out: Path
+    gas_norm: Optional[Path] = None   # None: gas fed as raw ppm (only the synthetic test data does this)
 
     @classmethod
     def resolve(cls, data_root: Optional[str] = None, manifest: Optional[str] = None,
-                out: Optional[str] = None) -> "Paths":
+                out: Optional[str] = None, gas_norm: Optional[str] = None) -> "Paths":
         def pick(value, env, default):
             raw = value or os.environ.get(env)
             return Path(raw).expanduser().resolve() if raw else default
@@ -45,6 +48,7 @@ class Paths:
             data_root=pick(data_root, "TR6_ROOT", DEFAULT_DATA_ROOT),
             manifest=pick(manifest, "TR6_MANIFEST", DEFAULT_MANIFEST),
             out=pick(out, "TRIMODAL_OUT", DEFAULT_OUT),
+            gas_norm=pick(gas_norm, "TR6_GAS_NORM", DEFAULT_GAS_NORM),
         )
 
     def check(self, need_images: bool = True) -> list[str]:
@@ -52,6 +56,8 @@ class Paths:
         problems = []
         if not self.manifest.is_file():
             problems.append(f"Manifest not found: {self.manifest}")
+        if self.gas_norm is not None and not Path(self.gas_norm).is_file():
+            problems.append(f"Gas normalisation stats not found: {self.gas_norm}")
         if need_images and not (self.data_root / "Classified").is_dir():
             problems.append(
                 f"TR-6 images not found: expected {self.data_root / 'Classified'} "
