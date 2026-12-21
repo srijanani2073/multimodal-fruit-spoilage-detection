@@ -198,3 +198,74 @@ def test_return_features_and_extraction(synthetic, tmp_path):
     # padded days are exactly where pad_mask says
     lens = [len(t["days"]) for t in meta["test"]]
     assert ((~arrays["test/pad_mask"]).sum(axis=1) == np.array(lens)).all()
+
+
+def _fake_external(root):
+    from PIL import Image
+    def img(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (40, 30), (120, 80, 40)).save(p)
+    for mod in ("DIGITAL PHOTOS", "TI IMAGES"):
+        for day in (1, 2):
+            for mat, cond in (("HALF MATURED", "15cm"), ("IMMATURE", "HEALTHY"), ("MATURED", "30CM DROP"),
+                              ("MATURE", "CHILLING INJURED MATURED")):
+                for k in range(3):
+                    img(root / "guava" / mod / f"DAY {day}" / mat / cond / f"{mod[:2]}_{day}_{k}.jpg")
+    for k in range(4):
+        img(root / "guava" / "DIGITAL PHOTOS" / "DISEASED" / f"d{k}.jpg")
+    for prod in ("Apple", "Cucumber"):
+        for mod, tag in (("RGB", "RGB"), ("Thermal", "Thermal")):
+            for grp in ("Organic", "Non-organic"):
+                for k in range(3):
+                    img(root / "organic" / prod / mod / f"{grp}- {prod}- {tag}" / f"{k}.jpg")
+    for fruit in ("Banana", "Apple"):
+        for st in ("Fresh", "Rotten", "Formalin-mixed"):
+            for k in range(3):
+                img(root / "fruitvision" / "Fruits Original" / fruit / st / f"{k}.jpg")
+    for cls in ("Banana Red 1", "Tomato 4", "Apple Rotten 1", "Kiwi 1"):
+        for k in range(3):
+            img(root / "fruits360" / "fruits-360" / "Test" / cls / f"r_{k}_100.jpg")
+
+
+def test_external_index_tiers_and_dataset(tmp_path):
+    from trimodal.data import collate
+    from trimodal.reliability import external as X
+    root, cache = tmp_path / "external_data", tmp_path / "cache"
+    _fake_external(root)
+    index = X.build_index(root)
+    by = lambda **kw: [r for r in index if all(r[k] == v for k, v in kw.items())]
+    assert len(by(dataset="guava", condition="diseased")) == 4
+    assert len(by(dataset="guava", condition="chilling_injury", modality="thermal")) == 6
+    assert {r["maturity"] for r in by(dataset="guava")} >= {"half_mature", "immature", "mature"}
+    assert len(by(dataset="organic", condition="non_organic", modality="rgb")) == 6
+    assert len(by(dataset="fruitvision")) == 18 and len(by(dataset="fruits360", condition="rotten")) == 3
+
+    guava = X.make_tier(index, "guava_both", n=100)
+    assert guava and all(s["ir"] and s["rgb"] for s in guava)
+    meta = {r["path"]: r for r in index}
+    for s in guava:   # pairs come from the same group
+        a, b = meta[s["rgb"]], meta[s["ir"]]
+        assert (a["condition"], a["day"], a["maturity"]) == (b["condition"], b["day"], b["maturity"])
+        assert a["modality"] == "rgb" and b["modality"] == "thermal"
+    assert X.make_tier(index, "guava_both", n=100) == guava          # deterministic
+    same = X.make_tier(index, "fruitvision_same", n=4)
+    assert len(same) == 4 and {s["produce"] for s in same} == {"banana"} and all(s["ir"] is None for s in same)
+    assert {s["produce"] for s in X.make_tier(index, "fruits360_tr6", n=50)} == {"banana", "tomato"}
+    g_rgb = X.make_tier(index, "guava_rgb", n=100)
+    assert "diseased" in {s["condition"] for s in g_rgb} and all(meta[s["rgb"]]["modality"] == "rgb" for s in g_rgb)
+    assert {s["produce"] for s in X.make_tier(index, "fruits360_new", n=50)} == {"apple", "kiwi"}
+
+    samples = guava[:3] + same[:2]
+    assert X.cache_resized({p for s in samples for p in (s["rgb"], s["ir"]) if p}, root, cache) > 0
+    some_tr6 = str(X.cache_path(cache, samples[0]["rgb"]))
+    controls = X.make_controls(2, [{"rgb": some_tr6, "ir": some_tr6, "fruit": "Banana"}])
+    ds = X.OODDayDataset(samples + controls, cache)
+    batch = collate([ds[i] for i in range(len(ds))])
+    assert batch["rgb_seq"].shape == (len(ds), 1, 3, 224, 224)
+    assert batch["ir_avail"][:3].all() and not batch["ir_avail"][3:5].any() and batch["gas_mask"].sum() == 0
+    blocked = [i for i, s in enumerate(ds.samples) if s["condition"] == "blocked"]
+    assert blocked and not torch.equal(batch["rgb_seq"][blocked[0], 0], ds[blocked[0]]["rgb_seq"][0] * 0)
+    model = TrimodalModel("full", pretrained=False).eval()
+    with torch.no_grad():
+        out = model(batch, return_features=True)
+    assert out["H_T"].shape == (len(ds), 64)
