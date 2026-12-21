@@ -338,22 +338,36 @@ class TrimodalModel(nn.Module):
         self.ir_encoder.unfreeze_backbone()
 
     # forward ----------------------------------------------------------------
-    def forward(self, batch: dict) -> dict:
+    def forward(self, batch: dict, return_features: bool = False) -> dict:
+        """With ``return_features`` (intermediate fusion only) the output also holds, per day:
+        ``emb_rgb``, ``emb_ir``, ``emb_gas`` (B, T, d) before availability masking, the fused tokens ``z``,
+        the temporal states ``H`` and ``gas_recon_days`` (gas predicted from the two cameras on every day);
+        and ``H_T`` (B, d). Used by the Phase 2 reliability layer; the outputs above are unchanged."""
         device = next(self.parameters()).device
         b = {k: v.to(device) for k, v in batch.items() if torch.is_tensor(v)}
         rgb_av, ir_av, gas_mask, pad_mask = b["rgb_avail"], b["ir_avail"], b["gas_mask"], b["pad_mask"]
         B, T = rgb_av.shape
         rows = torch.arange(B, device=device)
 
-        rgb = self.rgb_proj(self.rgb_encoder(b["rgb_seq"])) * rgb_av.unsqueeze(-1).float()
-        ir = self.ir_proj(self.ir_encoder(b["ir_seq"])) * ir_av.unsqueeze(-1).float()
-        gas = self.gas_proj(self.gas_encoder(b["gas_seq"], gas_mask, b["gas_delta"], pad_mask)) * gas_mask.unsqueeze(-1)
+        emb_rgb = self.rgb_proj(self.rgb_encoder(b["rgb_seq"]))
+        emb_ir = self.ir_proj(self.ir_encoder(b["ir_seq"]))
+        emb_gas = self.gas_proj(self.gas_encoder(b["gas_seq"], gas_mask, b["gas_delta"], pad_mask))
+        rgb = emb_rgb * rgb_av.unsqueeze(-1).float()
+        ir = emb_ir * ir_av.unsqueeze(-1).float()
+        gas = emb_gas * gas_mask.unsqueeze(-1)
 
         if self.fusion_type == "intermediate":
             z, _ = self.fusion(rgb.reshape(B * T, -1), ir.reshape(B * T, -1), gas.reshape(B * T, -1),
                                rgb_av.reshape(B * T), ir_av.reshape(B * T), gas_mask.reshape(B * T).bool())
-            H_T, last_idx = gather_last_valid(self.temporal(z.reshape(B, T, -1), pad_mask), pad_mask)
+            H = self.temporal(z.reshape(B, T, -1), pad_mask)
+            H_T, last_idx = gather_last_valid(H, pad_mask)
             cls_logits, reg_output = self.cls_head(H_T), self.reg_head(H_T)
+            if return_features:
+                feats = {"emb_rgb": emb_rgb, "emb_ir": emb_ir, "emb_gas": emb_gas, "z": z.reshape(B, T, -1),
+                         "H": H, "H_T": H_T,
+                         "gas_recon_days": self.gas_recon_head(torch.cat([rgb, ir], dim=-1))}
+        elif return_features:
+            raise ValueError("return_features needs the intermediate-fusion model")
         elif self.fusion_type == "early":
             z = self.early_proj(torch.cat([rgb, ir, gas], dim=-1))
             H_T, last_idx = gather_last_valid(self.temporal(z, pad_mask), pad_mask)
@@ -371,7 +385,10 @@ class TrimodalModel(nn.Module):
             reg_output = ((torch.stack(regs, dim=1).squeeze(-1) * avail).sum(dim=1) / denom.squeeze(-1)).unsqueeze(-1)
 
         gas_recon = self.gas_recon_head(torch.cat([rgb[rows, last_idx], ir[rows, last_idx]], dim=1))
-        return {"cls_logits": cls_logits, "reg_output": reg_output, "gas_recon": gas_recon, "last_idx": last_idx}
+        out = {"cls_logits": cls_logits, "reg_output": reg_output, "gas_recon": gas_recon, "last_idx": last_idx}
+        if return_features:
+            out.update(feats)
+        return out
 
 
 class UncertaintyWeightedLoss(nn.Module):

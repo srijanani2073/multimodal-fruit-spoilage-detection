@@ -161,3 +161,40 @@ def test_repo_gas_norm_stats_are_real():
     stats = json.load(open(DEFAULT_GAS_NORM))["stats"]
     assert all(v["n"] > 0 for fruit in stats.values() for v in fruit.values())
     assert stats["Banana"]["morning"]["mean_ppm"]["mean"] != 0.0
+
+
+def test_return_features_and_extraction(synthetic, tmp_path):
+    from trimodal.reliability import embeddings as E
+    paths, loaders = synthetic
+    torch.manual_seed(0)
+    model = TrimodalModel("full", pretrained=False).eval()
+    batch = next(iter(loaders["test"]))
+    with torch.no_grad():
+        plain = model(batch)
+        feats = model(batch, return_features=True)
+    assert torch.allclose(plain["cls_logits"], feats["cls_logits"])
+    B, T = batch["pad_mask"].shape
+    for k in ("emb_rgb", "emb_ir", "emb_gas", "z", "H"):
+        assert feats[k].shape == (B, T, 64)
+    assert feats["gas_recon_days"].shape == (B, T, 6)
+    rows = torch.arange(B)
+    assert torch.allclose(feats["H"][rows, feats["last_idx"]], feats["H_T"])
+
+    ckpts = {}
+    for seed in (0, 1):
+        torch.manual_seed(seed)
+        p = tmp_path / f"seed_{seed}" / "model_state.pt"
+        p.parent.mkdir()
+        torch.save(TrimodalModel("full", pretrained=False).state_dict(), p)
+        ckpts[seed] = p
+    arrays = E.extract_ensemble(ckpts, loaders, log=lambda *_: None)
+    n_test = len(loaders["datasets"]["test"])
+    assert arrays["test/H_T"].shape == (2, n_test, 64)
+    assert arrays["test/emb_rgb"].shape[:2] == (2, n_test)
+    meta = {s: E.trajectory_meta(loaders["datasets"][s]) for s in ("train", "val", "test")}
+    E.save(arrays, meta, tmp_path / "out")
+    back, meta_back = E.load(tmp_path / "out")
+    assert np.array_equal(back["test/H_T"], arrays["test/H_T"]) and len(meta_back["test"]) == n_test
+    # padded days are exactly where pad_mask says
+    lens = [len(t["days"]) for t in meta["test"]]
+    assert ((~arrays["test/pad_mask"]).sum(axis=1) == np.array(lens)).all()
