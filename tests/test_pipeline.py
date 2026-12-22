@@ -518,3 +518,28 @@ def test_fault_experiment(synthetic):
     assert emb.shape == base["emb_rgb"].shape and not np.allclose(emb[:, valid], base["emb_rgb"][:, valid])
     res2 = exp.run(emb_rgb=emb, faulty="rgb", touched=valid)
     assert set(res2["probs"]) == {"none", "auto", "oracle"} and res2["abstain_days"].shape == valid.shape
+
+
+def test_gaslogs(tmp_path):
+    from trimodal.reliability import gaslogs as G
+    import pandas as pd
+    line = lambda adc, rs, ppm: f"ADC: {adc} | Rs: {rs:.2f} kΩ | Rs/R0: {rs / 69.5:.2f} | Methane: {ppm:.2f} ppm"
+    days = [(60, 160.5, 15.2, 50, 194.6, 14.1), (40, 245.75, 12.9, 30, 331.0, 11.5)]
+    text = []
+    for i, (a1, r1, p1, a2, r2, p2) in enumerate(days, 1):
+        text += [f"Day {i}", "case 1", "R", line(a1, r1, p1), line(a1, r1, p1), "", "L", line(a2, r2, p2), ""]
+    text += ["Day 3", "case 1", "-null-", ""]
+    (tmp_path / "Banana.txt").write_text("\n".join(text), encoding="utf-8")
+    r = G.load_logs(tmp_path, ["Banana"])
+    assert len(r) == 6 and set(r.side) == {"L", "R"} and r.log_day.max() == 2
+    s = G.session_table(r)
+    man = pd.DataFrame({"fruit": ["Banana"] * 2, "actual_date": [1, 2], "label": ["not_spoiled", "spoiled"],
+                        "days_until_spoilage": [1, 0], "methane_morning_left": [14.1, 11.5],
+                        "methane_morning_right": [15.2, 12.9], "methane_afternoon_left": [np.nan] * 2,
+                        "methane_afternoon_right": [np.nan] * 2, "methane_evening_left": [np.nan] * 2,
+                        "methane_evening_right": [np.nan] * 2})
+    a = G.align(s, man)
+    assert a.log_day.tolist() == [1, 2]
+    d = G.day_features(s, a)
+    assert d.spoiled.tolist() == [0, 1] and d.log_rs.iloc[1] > d.log_rs.iloc[0]
+    assert G.auc_by_fruit(d, {"log Rs": "log_rs"}).loc["Banana", "log Rs"] == 1.0
