@@ -183,9 +183,9 @@ def recon_residual(gas_recon, gas_seq) -> np.ndarray:
 
 
 def recovery(f1_none, f1_auto, f1_oracle) -> float:
-    """Share of the F1 lost to the fault (oracle - none) that auto-masking wins back."""
+    """Share of the F1 lost to the fault (oracle - none) that auto-masking wins back; undefined when oracle masking does not beat no masking."""
     gap = f1_oracle - f1_none
-    return float("nan") if abs(gap) < 1e-12 else float((f1_auto - f1_none) / gap)
+    return float("nan") if gap < 1e-12 else float((f1_auto - f1_none) / gap)
 
 
 # ----------------------------------------------------------------------------- one experiment condition

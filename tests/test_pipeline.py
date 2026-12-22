@@ -483,6 +483,7 @@ def test_faults_module(synthetic):
     comb = Fm.RankCombiner().fit(np.arange(10.0), np.arange(10.0))
     assert comb.score([100.0], [100.0])[0] == 1.0 and comb.score([-1.0], [-1.0])[0] == 0.0
     assert abs(Fm.recovery(0.5, 0.7, 0.9) - 0.5) < 1e-12 and np.isnan(Fm.recovery(0.8, 0.8, 0.8))
+    assert np.isnan(Fm.recovery(0.79, 0.49, 0.78))
 
 
 def test_fault_experiment(synthetic):
