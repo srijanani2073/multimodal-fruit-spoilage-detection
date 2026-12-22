@@ -58,6 +58,36 @@ class CBAM(nn.Module):
         return x * sa, sa
 
 
+class SafeLayerNorm2d(nn.Module):
+    """Channel-wise LayerNorm for (N, C, H, W) maps written with elementary operations, as in the original
+    ConvNeXt code. Same parameters and result as torchvision's ``LayerNorm2d``; used instead because on
+    Apple GPUs (macOS 27) the backward pass of ``LayerNorm2d`` gives non-finite gradients for its weight
+    and bias, which made every model with the ConvNeXt branch diverge once those layers were unfrozen."""
+
+    def __init__(self, src: nn.Module):
+        super().__init__()
+        self.weight, self.bias = src.weight, src.bias
+        self.eps = src.eps
+
+    def forward(self, x):
+        u = x.mean(1, keepdim=True)
+        v = (x - u).pow(2).mean(1, keepdim=True)
+        x = (x - u) / torch.sqrt(v + self.eps)
+        return self.weight[:, None, None] * x + self.bias[:, None, None]
+
+
+def _replace_layernorm2d(module: nn.Module) -> int:
+    from torchvision.models.convnext import LayerNorm2d
+    n = 0
+    for name, child in module.named_children():
+        if isinstance(child, LayerNorm2d):
+            setattr(module, name, SafeLayerNorm2d(child))
+            n += 1
+        else:
+            n += _replace_layernorm2d(child)
+    return n
+
+
 def build_backbone(name: str, pretrained: bool = True, stochastic_depth: bool = True):
     from torchvision.models import (ConvNeXt_Tiny_Weights, EfficientNet_B0_Weights, convnext_tiny,
                                     efficientnet_b0)
@@ -67,6 +97,7 @@ def build_backbone(name: str, pretrained: bool = True, stochastic_depth: bool = 
         return base.features, 1280
     if name == "convnext_tiny":
         base = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None, **extra)
+        _replace_layernorm2d(base.features)
         return base.features, 768
     raise ValueError(f"Unknown backbone: {name}")
 

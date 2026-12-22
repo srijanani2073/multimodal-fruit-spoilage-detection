@@ -415,3 +415,26 @@ def test_training_stops_on_nan(synthetic, tmp_path, monkeypatch):
     with pytest.raises(FloatingPointError):
         T.train_one_seed("gas", 0, loaders, TrainConfig(epochs=1, pretrained=False), tmp_path / "r", "cpu", log=lambda *_: None)
     assert not (tmp_path / "r" / "model_state.pt").exists()
+
+
+def test_safe_layernorm2d_matches_torchvision():
+    from torchvision.models.convnext import LayerNorm2d
+    from trimodal.model import SafeLayerNorm2d, build_backbone
+    torch.manual_seed(0)
+    ref = LayerNorm2d(96, eps=1e-6)
+    with torch.no_grad():
+        ref.weight.normal_(); ref.bias.normal_()
+    safe = SafeLayerNorm2d(ref)
+    x1 = torch.randn(3, 96, 7, 7, requires_grad=True); x2 = x1.detach().clone().requires_grad_(True)
+    y1, y2 = ref(x1), safe(x2)
+    assert torch.allclose(y1, y2, atol=1e-5)
+    g = torch.randn_like(y1)
+    (y1 * g).sum().backward(); gw_ref, gb_ref = ref.weight.grad.clone(), ref.bias.grad.clone()
+    ref.weight.grad = None; ref.bias.grad = None
+    (y2 * g).sum().backward()
+    assert torch.allclose(ref.weight.grad, gw_ref, atol=1e-4) and torch.allclose(ref.bias.grad, gb_ref, atol=1e-4)
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-4)
+    bb, _ = build_backbone("convnext_tiny", pretrained=False)
+    assert sum(isinstance(m, SafeLayerNorm2d) for m in bb.modules()) == 4
+    assert not any(isinstance(m, LayerNorm2d) for m in bb.modules())
+    assert "6.0.weight" in bb.state_dict() and "0.1.bias" in bb.state_dict()
