@@ -370,3 +370,33 @@ def test_fast_auroc_matches_sklearn():
     a, b = rng.integers(0, 5, 40).astype(float), rng.integers(1, 6, 30).astype(float)
     ref = roc_auc_score(np.r_[np.zeros(40), np.ones(30)], np.r_[a, b])
     assert abs(fast_auroc(a, b) - ref) < 1e-12
+
+
+def test_calibration_module():
+    from trimodal.reliability import calibration as C
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, 400)
+    seen = np.where(rng.uniform(size=400) < 0.2, 1 - y, y)
+    z = np.where(seen[:, None] == np.array([0, 1]), 3.0, -3.0) + rng.normal(0, 0.5, (400, 2))
+    T = C.fit_temperature(z, y)
+    assert T > 1.5 and C.nll(z, y, T) < C.nll(z, y, 1.0)
+    p = C.prob_spoiled(z, T)
+    assert sum(b["n"] for b in C.reliability_bins(y, p)) == 400
+
+    assert C.conformal_quantile(np.arange(12) / 12, 0.1) == 11 / 12
+    assert C.conformal_quantile(np.arange(5) / 5, 0.1) == float("inf")
+    assert C.prediction_sets([0.9, 0.5, 0.1], 0.3) == [(1,), (), (0,)]
+    assert C.prediction_sets([0.6], 0.6) == [(0, 1)]
+    lo, hi = C.coverage_bounds(12, 0.1)
+    assert lo == 0.9 and abs(hi - (0.9 + 1 / 13)) < 1e-12
+    pr = rng.uniform(0, 1, 200); yy = (rng.uniform(0, 1, 200) < pr).astype(int)
+    s = C.set_summary(C.loo_conformal_sets(pr, yy, 0.1), yy)
+    assert s["coverage"] >= 0.85 and s["coverage 95% CI"][0] < s["coverage"] < s["coverage 95% CI"][1]
+
+    labels = np.array([1, 1, 0, 0, 1]); probs = np.array([0.9, 0.4, 0.2, 0.6, 0.55])
+    d = C.decide(probs, 0.5, ood=np.array([0, 0, 0, 0, 5]), ood_cut=1)
+    assert d.tolist() == [1, 0, 0, 1, -1]
+    assert C.expected_cost(labels, d, c_fn=5, c_manual=0.5) == (5 + 1 + 0.5) / 5
+    pol = C.optimal_policy(labels, probs, c_fn=10, ood=np.array([0, 3, 0, 0, 1]), c_manual=0.5)
+    assert pol["cost"] <= C.expected_cost(labels, C.decide(probs, 0.5), 10)
+    assert (C.budget_routing(probs, 0.5, np.arange(5.0), budget=0.2) == -1).sum() == 1
