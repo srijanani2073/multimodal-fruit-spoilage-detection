@@ -438,3 +438,82 @@ def test_safe_layernorm2d_matches_torchvision():
     assert sum(isinstance(m, SafeLayerNorm2d) for m in bb.modules()) == 4
     assert not any(isinstance(m, LayerNorm2d) for m in bb.modules())
     assert "6.0.weight" in bb.state_dict() and "0.1.bias" in bb.state_dict()
+
+
+def test_faults_module(synthetic):
+    from trimodal.reliability import faults as Fm
+    paths, loaders = synthetic
+    batch = next(iter(loaders["test"]))
+    torch.manual_seed(0)
+    m = TrimodalModel("full", pretrained=False).eval()
+    with torch.no_grad():
+        ref = m(batch, return_features=True)
+        e_rgb, e_ir = m.encode_image(batch["rgb_seq"], "rgb"), m.encode_image(batch["ir_seq"], "ir")
+        e_gas = m.encode_gas(batch["gas_seq"], batch["gas_mask"], batch["gas_delta"], batch["pad_mask"])
+        dec = m.decode(e_rgb, e_ir, e_gas, batch["rgb_avail"], batch["ir_avail"], batch["gas_mask"], batch["pad_mask"])
+    assert torch.allclose(dec["cls_logits"], ref["cls_logits"], atol=1e-5)
+    assert torch.allclose(dec["gas_recon_days"], ref["gas_recon_days"], atol=1e-5)
+
+    ds = loaders["datasets"]["test"]
+    for i, t in enumerate(ds.trajectories[: batch["pad_mask"].shape[0]]):
+        T = len(t["days"])
+        day = np.array([[d["day_idx"] for d in t["days"]]]); gm = batch["gas_mask"][i:i+1, :T].numpy()
+        assert np.allclose(Fm.gas_delta(day, gm, np.zeros((1, T), bool))[0], batch["gas_delta"][i, :T].numpy())
+
+    rng = np.random.default_rng(0)
+    g = np.zeros((2, 4, 6), np.float32); g[..., Fm.SESSION] = 0.5
+    gm = np.ones((2, 4)); pad = np.zeros((2, 4), bool); pad[1, 3] = True; sig = np.ones(6)
+    d, tch = Fm.gas_fault(g, gm, pad, "drift", 4, sig, rng)
+    assert np.allclose(d[0, :, Fm.LEFT], [1, 2, 3, 4]) and np.allclose(d[1, 2, Fm.LEFT], 4) and tch[0].all()
+    assert np.allclose(d[..., Fm.SESSION], 0.5) and np.allclose(d[..., Fm.STD], 0)
+    s, tch = Fm.gas_fault(np.random.default_rng(1).normal(size=(2, 4, 6)).astype(np.float32), gm, pad, "stuck", 0, sig, rng)
+    assert np.allclose(s[0, 1:, :5], s[0, 0, :5]) and not tch[:, 0].any()
+    dis, _ = Fm.gas_fault(g, gm, pad, "disagreement", 2, sig, rng)
+    assert np.allclose(dis[0, :, Fm.ABSDIFF], 2)
+
+    img = (torch.rand(3, 224, 224) - 0.45) / 0.25
+    for mod, kinds in Fm.IMAGE_FAULTS.items():
+        for kind in kinds:
+            out = Fm.image_fault(img, mod, kind, 2, np.random.default_rng(0))
+            assert out.shape == img.shape and torch.isfinite(out).all() and not torch.allclose(out, img)
+
+    E_tr = [rng.normal(0, 1, (300, 8))]; y = rng.integers(0, 2, 300)
+    det = Fm.ModalityDetector().fit(E_tr, y)
+    assert det.score([rng.normal(5, 1, (20, 8))]).min() > np.percentile(det.score(E_tr), 99)
+    comb = Fm.RankCombiner().fit(np.arange(10.0), np.arange(10.0))
+    assert comb.score([100.0], [100.0])[0] == 1.0 and comb.score([-1.0], [-1.0])[0] == 0.0
+    assert abs(Fm.recovery(0.5, 0.7, 0.9) - 0.5) < 1e-12 and np.isnan(Fm.recovery(0.8, 0.8, 0.8))
+
+
+def test_fault_experiment(synthetic):
+    from trimodal.reliability import faults as Fm
+    from trimodal.reliability import embeddings as E
+    paths, loaders = synthetic
+    models = []
+    for s in (0, 1):
+        torch.manual_seed(s); models.append(TrimodalModel("full", pretrained=False).eval())
+    ds = loaders["datasets"]["test"]
+    parts = [E.extract_split(m, loaders["test"]) for m in models]
+    T = parts[0]["pad_mask"].shape[1]
+    base = {"emb_rgb": np.stack([p["emb_rgb"] for p in parts]), "emb_ir": np.stack([p["emb_ir"] for p in parts]),
+            "gas_seq": parts[0]["gas_seq"], "rgb_avail": parts[0]["rgb_avail"], "ir_avail": parts[0]["ir_avail"],
+            "gas_mask": parts[0]["gas_mask"], "pad_mask": parts[0]["pad_mask"],
+            "day_idx": np.array([[d["day_idx"] for d in t["days"]] + [0] * (T - len(t["days"])) for t in ds.trajectories])}
+    valid = ~base["pad_mask"]; y = np.repeat(parts[0]["label"][:, None], T, 1)
+    dets = {}
+    for k, key, av in (("rgb", "emb_rgb", base["rgb_avail"]), ("ir", "emb_ir", base["ir_avail"]), ("gas", "emb_gas", base["gas_mask"])):
+        msk = valid & (np.asarray(av) > 0)
+        dets[k] = Fm.ModalityDetector().fit([p[key][msk] for p in parts], y[msk])
+    comb = Fm.RankCombiner().fit(np.arange(10.0), np.arange(10.0))
+    exp = Fm.FaultExperiment(models, base, dets, comb, {"rgb": 1e9, "ir": 1e9, "gas": 2.0}, "cpu")
+    clean = exp.run()
+    ref = np.mean([torch.softmax(torch.tensor(p["cls_logits"]), -1)[:, 1].numpy() for p in parts], axis=0)
+    assert np.allclose(clean["probs"]["none"], ref, atol=1e-5) and np.allclose(clean["probs"]["oracle"], ref, atol=1e-5)
+    g, touched = Fm.gas_fault(base["gas_seq"], base["gas_mask"], base["pad_mask"], "drift", 8, np.ones(6), np.random.default_rng(0))
+    res = exp.run(gas_seq=g, faulty="gas", touched=touched)
+    assert not np.allclose(res["probs"]["none"], res["probs"]["oracle"])
+    assert np.isnan(res["scores"]["gas"][~valid]).all()
+    emb = Fm.faulty_image_embeddings(models, ds, "rgb", "occlusion", 2, np.random.default_rng(0), T, "cpu")
+    assert emb.shape == base["emb_rgb"].shape and not np.allclose(emb[:, valid], base["emb_rgb"][:, valid])
+    res2 = exp.run(emb_rgb=emb, faulty="rgb", touched=valid)
+    assert set(res2["probs"]) == {"none", "auto", "oracle"} and res2["abstain_days"].shape == valid.shape

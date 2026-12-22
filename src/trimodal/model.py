@@ -371,6 +371,29 @@ class TrimodalModel(nn.Module):
         self.ir_encoder.unfreeze_backbone()
 
     # forward ----------------------------------------------------------------
+    # pieces of the forward pass, for the fault experiments (C3) ---------------------------------------
+    def encode_image(self, seq: torch.Tensor, which: str) -> torch.Tensor:
+        """(B, T, 3, H, W) -> (B, T, d) embedding of one camera ('rgb' or 'ir'), before availability masking."""
+        enc, proj = (self.rgb_encoder, self.rgb_proj) if which == "rgb" else (self.ir_encoder, self.ir_proj)
+        return proj(enc(seq))
+
+    def encode_gas(self, gas_seq, gas_mask, gas_delta, pad_mask) -> torch.Tensor:
+        return self.gas_proj(self.gas_encoder(gas_seq, gas_mask, gas_delta, pad_mask))
+
+    def decode(self, emb_rgb, emb_ir, emb_gas, rgb_av, ir_av, gas_mask, pad_mask) -> dict:
+        """Intermediate-fusion model from per-modality embeddings: the forward pass after the encoders."""
+        B, T = rgb_av.shape
+        rows = torch.arange(B, device=rgb_av.device)
+        rgb = emb_rgb * rgb_av.unsqueeze(-1).float()
+        ir = emb_ir * ir_av.unsqueeze(-1).float()
+        gas = emb_gas * gas_mask.unsqueeze(-1)
+        z, _ = self.fusion(rgb.reshape(B * T, -1), ir.reshape(B * T, -1), gas.reshape(B * T, -1),
+                           rgb_av.reshape(B * T), ir_av.reshape(B * T), gas_mask.reshape(B * T).bool())
+        H = self.temporal(z.reshape(B, T, -1), pad_mask)
+        H_T, last_idx = gather_last_valid(H, pad_mask)
+        return {"cls_logits": self.cls_head(H_T), "reg_output": self.reg_head(H_T), "H_T": H_T, "last_idx": last_idx,
+                "gas_recon_days": self.gas_recon_head(torch.cat([rgb, ir], dim=-1))}
+
     def forward(self, batch: dict, return_features: bool = False) -> dict:
         """With ``return_features`` (intermediate fusion only) the output also holds, per day:
         ``emb_rgb``, ``emb_ir``, ``emb_gas`` (B, T, d) before availability masking, the fused tokens ``z``,
