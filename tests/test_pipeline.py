@@ -400,3 +400,18 @@ def test_calibration_module():
     pol = C.optimal_policy(labels, probs, c_fn=10, ood=np.array([0, 3, 0, 0, 1]), c_manual=0.5)
     assert pol["cost"] <= C.expected_cost(labels, C.decide(probs, 0.5), 10)
     assert (C.budget_routing(probs, 0.5, np.arange(5.0), budget=0.2) == -1).sum() == 1
+
+
+def test_training_stops_on_nan(synthetic, tmp_path, monkeypatch):
+    import trimodal.training as T
+    from trimodal.config import TrainConfig
+    paths, loaders = synthetic
+    real = T.multitask_loss
+    def bad(*a, **k):
+        loss, parts = real(*a, **k)
+        return loss * float("nan"), parts
+    monkeypatch.setattr(T, "multitask_loss", bad)
+    import pytest
+    with pytest.raises(FloatingPointError):
+        T.train_one_seed("gas", 0, loaders, TrainConfig(epochs=1, pretrained=False), tmp_path / "r", "cpu", log=lambda *_: None)
+    assert not (tmp_path / "r" / "model_state.pt").exists()

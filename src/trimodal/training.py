@@ -141,6 +141,9 @@ def train_one_seed(variant: str, seed: int, loaders: dict, cfg: TrainConfig, run
         for batch in loaders["train"]:
             out = model(batch)
             loss, parts = multitask_loss(out, batch, criterion, cfg.class_weights, device)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"{variant} seed {seed}: non-finite loss at epoch {epoch} "
+                                         f"({ {k: round(v, 4) for k, v in parts.items()} }); run not saved")
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(clip_params, max_norm=cfg.grad_clip)
