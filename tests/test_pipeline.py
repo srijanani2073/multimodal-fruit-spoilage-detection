@@ -314,3 +314,59 @@ def test_calibration_stats():
     r = paired_bootstrap_auc(y, p, 1 - p, n_boot=500)
     assert r["delta_auc"] == 1.0 and r["p_value"] < 0.05
     assert bootstrap_auc_ci(y, p, n_boot=200)["auc"] == 1.0
+
+
+def test_ood_module(synthetic, tmp_path):
+    from trimodal.reliability import ood as O
+    paths, loaders = synthetic
+    test_ds = loaders["datasets"]["test"]
+    days = O.single_day_dataset(test_ds)
+    assert len(days) == test_ds.n_days() and all(len(t["days"]) == 1 for t in days.trajectories)
+    masked = O.single_day_dataset(test_ds, drop=("ir", "gas"))
+    item = masked[0]
+    assert not item["ir_avail"].any() and item["gas_mask"].sum() == 0 and item["rgb_avail"].all()
+
+    ck = {}
+    for s in (0, 1):
+        torch.manual_seed(s)
+        p = tmp_path / f"seed_{s}" / "model_state.pt"; p.parent.mkdir()
+        torch.save(TrimodalModel("full", pretrained=False).state_dict(), p); ck[s] = p
+    out = O.run_ensemble(ck, "full", days, "cpu", log=lambda *_: None)
+    assert out["logits"].shape == (2, len(days), 2) and out["H"].shape == (2, len(days), 64)
+
+    rng = np.random.default_rng(0)
+    H_id = rng.normal(0, 1, (2, 200, 8)); y = rng.integers(0, 2, 200)
+    H_far = rng.normal(6, 1, (2, 50, 8))
+    m = O.Mahalanobis().fit(H_id, y)
+    assert m.score(H_far).min() > np.percentile(m.score(H_id), 99)
+    head = O.ProduceHead().fit(H_id, rng.integers(0, 3, 200))
+    assert head.score(H_id).shape == (200,)
+
+    lg = np.array([[[5.0, 0.0], [0.1, 0.0]], [[5.0, 0.0], [0.0, 0.1]]])
+    assert O.msp_score(lg)[0] < O.msp_score(lg)[1]
+    assert O.energy_score(lg)[0] < O.energy_score(lg)[1]
+    assert O.ensemble_score(lg)[0] < 0.01
+
+    v = np.arange(1, 22, dtype=float)
+    assert O.acceptance_threshold(v, 0.95) == 20.0 and O.acceptance_threshold(v, 0.99) == 21.0
+    ids, oods = rng.normal(0, 1, 60), rng.normal(2, 1, 40)
+    d = O.detection_metrics(ids, oods)
+    assert 0.85 < d["AUROC"] < 1 and 0 <= d["FPR@95TPR"] <= 1
+    b = O.bootstrap_auroc(ids, oods, id_clusters=np.repeat(np.arange(12), 5), n_boot=300)
+    assert b["ci_low"] < d["AUROC"] < b["ci_high"]
+    pb = O.paired_bootstrap_auroc(ids, oods, -ids, -oods, n_boot=300)
+    assert pb["delta_AUROC"] > 0.5 and pb["p_value"] < 0.05
+
+    labels = np.array([0, 1, 1, 0, 1]); preds = np.array([0, 1, 0, 0, 1]); sc = np.array([0.1, 0.2, 0.9, 0.3, 0.4])
+    rc = O.risk_coverage(sc, labels, preds)
+    assert rc["risk"][-1] == 0.2 and rc["risk"][3] == 0.0
+    assert O.f1_at_coverage(sc, labels, preds, 0.8) == 1.0
+
+
+def test_fast_auroc_matches_sklearn():
+    from sklearn.metrics import roc_auc_score
+    from trimodal.reliability.ood import fast_auroc
+    rng = np.random.default_rng(1)
+    a, b = rng.integers(0, 5, 40).astype(float), rng.integers(1, 6, 30).astype(float)
+    ref = roc_auc_score(np.r_[np.zeros(40), np.ones(30)], np.r_[a, b])
+    assert abs(fast_auroc(a, b) - ref) < 1e-12
