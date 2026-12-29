@@ -9,3 +9,7 @@ shap==0.52.0                    # notebook 10 (explainability)
 thop==0.1.1.post2209072238      # FLOPs in notebooks 04 and 07
 opencv-python==5.0.0.93         # Grad-CAM overlays in notebook 10
 # Notebook 07 also downloads DINOv2 through torch.hub (needs internet on first run).
+
+# Semester 4 open-set study (notebooks/01_feature_extraction)
+open_clip_torch
+transformers

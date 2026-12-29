@@ -158,3 +158,6 @@ runs_P2/**/*.pt
 runs_P2/**/*.npz
 notebooks/P2_00*.ipynb
 runs_P2/P2_00*/
+
+# Semester 4 outputs (never committed)
+runs_sem4/

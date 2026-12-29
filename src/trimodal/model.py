@@ -398,7 +398,7 @@ class TrimodalModel(nn.Module):
         """With ``return_features`` (intermediate fusion only) the output also holds, per day:
         ``emb_rgb``, ``emb_ir``, ``emb_gas`` (B, T, d) before availability masking, the fused tokens ``z``,
         the temporal states ``H`` and ``gas_recon_days`` (gas predicted from the two cameras on every day);
-        and ``H_T`` (B, d). Used by the Phase 2 reliability layer; the outputs above are unchanged."""
+        and ``H_T`` (B, d). The outputs above are unchanged."""
         device = next(self.parameters()).device
         b = {k: v.to(device) for k, v in batch.items() if torch.is_tensor(v)}
         rgb_av, ir_av, gas_mask, pad_mask = b["rgb_avail"], b["ir_avail"], b["gas_mask"], b["pad_mask"]
