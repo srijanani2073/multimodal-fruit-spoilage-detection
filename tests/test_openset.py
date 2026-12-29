@@ -79,3 +79,29 @@ def test_cluster_bootstrap_brackets_estimate():
     ci = L.cluster_bootstrap(v[~o], v[o], day[~o], day[o], n_boot=300)
     est = L.auroc(v[~o], v[o])
     assert ci["auroc_lo"] <= est <= ci["auroc_hi"]
+
+
+def test_late_day_control():
+    X, t = _toy()
+    late = L.late_days(t, "A/not_spoiled", 2)
+    assert sorted(t.loc[late, "day"].unique()) == [5, 6] and set(t.loc[late, "cls"]) == {"A/not_spoiled"}
+    drop = (t["cls"] == "A/spoiled").to_numpy()
+    df = L.run_masked(X, t, late, drop=drop, k=3, seed=0)
+    assert set(df["row"]).isdisjoint(np.flatnonzero(drop))
+    assert (df["role"] == "ood").sum() == late.sum()
+    same = L.evaluate(df, t, "A/late_fresh", L.FITTED, view="same", level="day")
+    assert (same["n_id"] == 4).all() and (same["n_ood"] == 2).all()
+
+
+def test_run_round_equals_masked():
+    X, t = _toy()
+    a = L.run_round(X, t, "C/spoiled", k=3, seed=2)
+    b = L.run_masked(X, t, (t["cls"] == "C/spoiled").to_numpy(), k=3, seed=2)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_drift_curve():
+    X, t = _toy(sep=3.0)
+    c = L.drift_curve(X, t, "B")
+    assert len(c) == 10 and list(c["day"]) == list(range(1, 11))
+    assert c.loc[c["label"] == "spoiled", "dist"].mean() > c.loc[c["label"] == "not_spoiled", "dist"].mean()

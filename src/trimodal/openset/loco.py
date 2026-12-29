@@ -159,9 +159,17 @@ def fit_and_score(Xfit, yfit, Xs: list, seed: int = 0) -> dict:
 def run_round(X: np.ndarray, table: pd.DataFrame, hidden: str, k: int = 5, seed: int = 0,
               text: dict | None = None) -> pd.DataFrame:
     """Per-image scores of one LOCO round: columns row, role ('id'/'ood'), fold, one column per method."""
+    return run_masked(X, table, (table["cls"] == hidden).to_numpy(), k=k, seed=seed, text=text)
+
+
+def run_masked(X: np.ndarray, table: pd.DataFrame, hidden: np.ndarray, drop: np.ndarray | None = None,
+               k: int = 5, seed: int = 0, text: dict | None = None) -> pd.DataFrame:
+    """Like ``run_round`` with any set of hidden images; ``drop`` images take no part at all."""
     cls = table["cls"].to_numpy()
-    known = np.flatnonzero(cls != hidden)
-    ood = np.flatnonzero(cls == hidden)
+    drop = np.zeros(len(table), bool) if drop is None else np.asarray(drop, bool)
+    hidden = np.asarray(hidden, bool) & ~drop
+    known = np.flatnonzero(~hidden & ~drop)
+    ood = np.flatnonzero(hidden)
     fold = day_folds(table, known, k, seed)
     id_scores = {m: np.empty(len(known)) for m in FITTED}
     ood_scores = {m: np.zeros(len(ood)) for m in FITTED}
@@ -182,6 +190,25 @@ def run_round(X: np.ndarray, table: pd.DataFrame, hidden: str, k: int = 5, seed:
     if text is not None:
         df["zero_shot"] = zero_shot(X[df["row"].to_numpy()], text, table["fruit"].to_numpy()[df["row"].to_numpy()])
     return df
+
+
+def late_days(table: pd.DataFrame, cls: str, n: int) -> np.ndarray:
+    """Mask of the last ``n`` days of one class."""
+    days = sorted(table.loc[table["cls"] == cls, "day"].unique())[-n:]
+    return ((table["cls"] == cls) & table["day"].isin(days)).to_numpy()
+
+
+def drift_curve(X: np.ndarray, table: pd.DataFrame, fruit: str, ref_days: int = 1) -> pd.DataFrame:
+    """Per day of one produce: cosine distance of the day's mean feature to the mean of its first days."""
+    t = table[table["fruit"] == fruit]
+    Z = l2(X[t.index.to_numpy()])
+    first = sorted(t["day"].unique())[:ref_days]
+    ref = l2(Z[t["day"].isin(first).to_numpy()].mean(0))
+    rows = []
+    for (d, lab), g in t.reset_index(drop=True).groupby(["day", "label"]):
+        dist = 1 - Z[g.index.to_numpy()] @ ref
+        rows.append({"fruit": fruit, "day": d, "label": lab, "dist": float(dist.mean()), "sd": float(dist.std())})
+    return pd.DataFrame(rows)
 
 
 def auroc(id_s, ood_s) -> float:
@@ -234,7 +261,7 @@ def evaluate(scores: pd.DataFrame, table: pd.DataFrame, hidden: str, methods, vi
     s = scores.reset_index(drop=True)
     keep = np.ones(len(s), bool)
     if view == "same":
-        produce = hidden.split("/")[0]
+        produce = hidden.split("/")[0]  # 'Fruit/anything' names the produce
         keep = (s["role"] == "ood").to_numpy() | (t["fruit"] == produce).to_numpy()
     s, t = s[keep].reset_index(drop=True), t[keep].reset_index(drop=True)
     day = (t["cls"] + "|" + t["date"].astype(str)).to_numpy()
