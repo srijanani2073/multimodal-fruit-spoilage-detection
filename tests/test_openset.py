@@ -105,3 +105,51 @@ def test_drift_curve():
     c = L.drift_curve(X, t, "B")
     assert len(c) == 10 and list(c["day"]) == list(range(1, 11))
     assert c.loc[c["label"] == "spoiled", "dist"].mean() > c.loc[c["label"] == "not_spoiled", "dist"].mean()
+
+
+def _toy_shift(seed=0, spoil=2.0, age=0.3, d=48):
+    rng = np.random.default_rng(seed)
+    S = rng.normal(size=d)
+    S /= np.linalg.norm(S)
+    A = rng.normal(size=d)
+    A -= A @ S * S
+    A /= np.linalg.norm(A)
+    rows, X = [], []
+    for f in "ABCDE":
+        base = rng.normal(size=d) * 3
+        for day in range(1, 13):
+            lab = "spoiled" if day > 8 else "not_spoiled"
+            for _ in range(6):
+                rows.append({"fruit": f, "label": lab, "cls": f"{f}/{lab}", "date": f"d{day:02d}", "day": day})
+                X.append(base + age * day * A + (spoil if lab == "spoiled" else 0) * S + rng.normal(size=d))
+    text = {"feats": np.stack([s * S for _ in "ABCDE" for s in (-1, 1)]),
+            "fruit": np.array([f for f in "ABCDE" for _ in (0, 1)]),
+            "state": np.array([st for _ in "ABCDE" for st in ("fresh", "spoiled")])}
+    return np.array(X, dtype=np.float32), pd.DataFrame(rows), text
+
+
+def test_transfer_detects_unseen_shift_and_discounts_ageing():
+    from functools import partial
+    from trimodal.openset import transfer as T
+    X, t, text = _toy_shift()
+    scorer = partial(T.transfer_scorer, text=text)
+    df = L.run_masked(X, t, (t["cls"] == "C/spoiled").to_numpy(), k=3, seed=0, scorer=scorer)
+    methods = list(T.METHODS_IMG) + list(T.METHODS_TEXT)
+    assert set(methods) <= set(df.columns)
+    same = L.evaluate(df, t, "C/spoiled", methods, view="same").set_index("method")["auroc"]
+    assert (same > 0.8).all()
+    late = L.late_days(t, "C/not_spoiled", 3)
+    ctrl = L.run_masked(X, t, late, drop=(t["cls"] == "C/spoiled").to_numpy(), k=3, seed=0, scorer=scorer)
+    tm = L.evaluate(ctrl, t, "C/late", methods, view="same").set_index("method")["auroc"]
+    assert tm["shift_img_perp"] < tm["shift_img"]
+    fruit_c = (t["fruit"].to_numpy()[df["row"].to_numpy()] == "C")
+    assert df.loc[fruit_c, methods].notna().all().all()
+
+
+def test_paired_bootstrap():
+    rng = np.random.default_rng(0)
+    days_i, days_o = np.repeat(np.arange(10), 5), np.repeat(np.arange(4), 5)
+    a_i, a_o = rng.normal(size=50), rng.normal(2, size=20)
+    b_i, b_o = rng.normal(size=50), rng.normal(0.2, size=20)
+    r = L.paired_bootstrap(a_i, a_o, b_i, b_o, days_i, days_o, n_boot=300)
+    assert r["delta"] > 0 and r["delta_lo"] <= r["delta"] <= r["delta_hi"] and r["p_le_0"] < 0.05

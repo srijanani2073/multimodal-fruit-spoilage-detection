@@ -162,30 +162,35 @@ def run_round(X: np.ndarray, table: pd.DataFrame, hidden: str, k: int = 5, seed:
     return run_masked(X, table, (table["cls"] == hidden).to_numpy(), k=k, seed=seed, text=text)
 
 
+def baseline_scorer(Xfit, tfit, Xs, ts, seed=0) -> dict:
+    return fit_and_score(Xfit, tfit["cls"].to_numpy(), Xs, seed=seed)
+
+
 def run_masked(X: np.ndarray, table: pd.DataFrame, hidden: np.ndarray, drop: np.ndarray | None = None,
-               k: int = 5, seed: int = 0, text: dict | None = None) -> pd.DataFrame:
-    """Like ``run_round`` with any set of hidden images; ``drop`` images take no part at all."""
-    cls = table["cls"].to_numpy()
+               k: int = 5, seed: int = 0, text: dict | None = None, scorer=baseline_scorer) -> pd.DataFrame:
+    """Like ``run_round`` with any set of hidden images; ``drop`` images take no part at all.
+
+    ``scorer(Xfit, table_fit, [X_a, X_b], [table_a, table_b], seed) -> {method: [scores_a, scores_b]}`` fits on
+    the fit images and scores the two sets; the default runs every baseline detector."""
     drop = np.zeros(len(table), bool) if drop is None else np.asarray(drop, bool)
     hidden = np.asarray(hidden, bool) & ~drop
     known = np.flatnonzero(~hidden & ~drop)
     ood = np.flatnonzero(hidden)
     fold = day_folds(table, known, k, seed)
-    id_scores = {m: np.empty(len(known)) for m in FITTED}
-    ood_scores = {m: np.zeros(len(ood)) for m in FITTED}
+    id_scores, ood_scores = {}, {}
     for f in range(k):
         fit, test = known[fold != f], known[fold == f]
         if len(test) == 0:
             continue
-        s = fit_and_score(X[fit], cls[fit], [X[test], X[ood]], seed=seed)
-        for m in FITTED:
-            id_scores[m][fold == f] = s[m][0]
-            ood_scores[m] += s[m][1]
+        s = scorer(X[fit], table.iloc[fit], [X[test], X[ood]], [table.iloc[test], table.iloc[ood]], seed)
+        for m, (a, b) in s.items():
+            id_scores.setdefault(m, np.full(len(known), np.nan))[fold == f] = a
+            ood_scores[m] = ood_scores.get(m, 0) + b
     n_used = len(np.unique(fold))
     df = pd.DataFrame({"row": np.concatenate([known, ood]),
                        "role": ["id"] * len(known) + ["ood"] * len(ood),
                        "fold": np.concatenate([fold, np.full(len(ood), -1)])})
-    for m in FITTED:
+    for m in id_scores:
         df[m] = np.concatenate([id_scores[m], ood_scores[m] / n_used])
     if text is not None:
         df["zero_shot"] = zero_shot(X[df["row"].to_numpy()], text, table["fruit"].to_numpy()[df["row"].to_numpy()])
@@ -275,3 +280,23 @@ def evaluate(scores: pd.DataFrame, table: pd.DataFrame, hidden: str, methods, vi
         rows.append({"method": m, "n_id": int((~is_ood).sum()), "n_ood": int(is_ood.sum()),
                      **metrics(v[~is_ood], v[is_ood])})
     return pd.DataFrame(rows)
+
+
+def paired_bootstrap(id_a, ood_a, id_b, ood_b, id_days, ood_days, n_boot: int = 2000, seed: int = 0) -> dict:
+    """AUROC of score a minus score b on the same images; days resampled within each side.
+
+    Returns the observed difference, its 95% interval and the one-sided share of resamples with a <= b."""
+    rng = np.random.default_rng(seed)
+
+    def groups(days):
+        _, inv = np.unique(days, return_inverse=True)
+        return [np.flatnonzero(inv == g) for g in range(inv.max() + 1)]
+    gi, go = groups(id_days), groups(ood_days)
+    diffs = []
+    for _ in range(n_boot):
+        a = np.concatenate([gi[j] for j in rng.integers(len(gi), size=len(gi))])
+        b = np.concatenate([go[j] for j in rng.integers(len(go), size=len(go))])
+        diffs.append(auroc(id_a[a], ood_a[b]) - auroc(id_b[a], ood_b[b]))
+    diffs = np.array(diffs)
+    return {"delta": auroc(id_a, ood_a) - auroc(id_b, ood_b), "delta_lo": float(np.quantile(diffs, 0.025)),
+            "delta_hi": float(np.quantile(diffs, 0.975)), "p_le_0": float((diffs <= 0).mean())}
