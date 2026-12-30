@@ -233,3 +233,46 @@ def test_prompts_for_new_produce():
     assert set(p["fruit"]) == {"Apple", "Indian_Gooseberry"}
     assert p["prompt"].str.contains("apple").any() and p["prompt"].str.contains("Indian gooseberry").any()
     assert len(F.prompts()) == 6 * 2 * 3 * len(F.TEMPLATES)
+
+
+def test_ood_tables_and_rates(tmp_path):
+    from PIL import Image
+    from trimodal.openset import ood as O
+
+    def img(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (20, 20)).save(p)
+    for pr in ("Apple", "Mushroom"):
+        for k in range(3):
+            img(tmp_path / "organic" / pr / "RGB" / f"Organic- {pr}- RGB" / f"{k}.jpg")
+            img(tmp_path / "organic" / pr / "Thermal" / f"Organic- {pr}- Thermal" / f"{k}.jpg")
+    for c in ("Banana", "Tomato 1", "Kiwi"):
+        for k in range(4):
+            img(tmp_path / "fruits360" / "fruits-360" / "Test" / c / f"{k}.jpg")
+    org = O.organic_table(tmp_path, max_per_class=None)
+    assert len(org) == 6 and not org["path"].str.contains("Thermal").any()
+    f360 = O.fruits360_table(tmp_path, max_per_group=None)
+    assert (f360.groupby("cls").size() == pd.Series({"fruits360_other": 4, "fruits360_tr6": 8})).all()
+    X, t = _toy()
+    s = O.day_sample(t, 2)
+    assert (s.groupby(["cls", "date"]).size() == 2).all() and s.index.isin(t.index).all()
+    r = O.acceptance_rates(np.arange(100.0), np.arange(100.0), {"far": np.full(10, 500.0)})
+    assert r["detect_far"] == 1.0 and r["false_alarm"] == pytest.approx(0.04, abs=0.02)
+
+
+def test_phase1_scores_on_images(tmp_path):
+    import torch
+    from PIL import Image
+    from trimodal.model import TrimodalModel
+    from trimodal.openset import ood as O
+    ck = tmp_path / "seed_0" / "model_state.pt"
+    ck.parent.mkdir()
+    torch.save(TrimodalModel("full", pretrained=False).state_dict(), ck)
+    paths = []
+    for k in range(3):
+        p = tmp_path / f"{k}.jpg"
+        Image.new("RGB", (40, 40), (k * 60, 100, 50)).save(p)
+        paths.append(str(p))
+    sc = O.phase1_scores({0: ck}, paths, "cpu", mc_passes=2)
+    assert set(sc) == {"msp", "energy", "mc_entropy"}
+    assert all(len(v) == 3 and np.isfinite(v).all() for v in sc.values())
