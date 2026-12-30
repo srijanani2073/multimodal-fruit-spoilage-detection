@@ -153,3 +153,48 @@ def test_paired_bootstrap():
     b_i, b_o = rng.normal(size=50), rng.normal(0.2, size=20)
     r = L.paired_bootstrap(a_i, a_o, b_i, b_o, days_i, days_o, n_boot=300)
     assert r["delta"] > 0 and r["delta_lo"] <= r["delta"] <= r["delta_hi"] and r["p_le_0"] < 0.05
+
+
+def test_trajectory_scorer_flags_departure_from_trend():
+    from trimodal.openset import trajectory as J
+    X, t, _ = _toy_shift(spoil=3.0, age=0.4)
+    df = L.run_masked(X, t, (t["cls"] == "B/spoiled").to_numpy(), k=3, seed=0, scorer=J.trajectory_scorer)
+    same = L.evaluate(df, t, "B/spoiled", ["traj_resid"], view="same")
+    assert same["auroc"].iloc[0] > 0.8
+
+
+def test_fuse_standardises_per_produce():
+    from trimodal.openset import trajectory as J
+    X, t = _toy(sep=2.0)
+    df = L.run_round(X, t, "A/spoiled", k=3, seed=0)
+    one = J.fuse({"a": df}, t, [("a", "knn")])
+    fr = t["fruit"].to_numpy()[df["row"].to_numpy()]
+    idm = (df["role"] == "id").to_numpy()
+    for f in "BC":
+        v = one[(fr == f) & idm]
+        assert abs(v.mean()) < 1e-9 and abs(v.std() - 1) < 1e-6
+    two = J.fuse({"a": df, "b": df}, t, [("a", "knn"), ("b", "knn")])
+    assert np.allclose(one, two)
+
+
+def test_shift_similarity_is_cosine_matrix():
+    from trimodal.openset import trajectory as J
+    X, t, _ = _toy_shift(spoil=4.0)
+    M = J.shift_similarity(X, t)
+    assert list(M.index) == list("ABCDE") and np.allclose(np.diag(M), 1)
+    assert np.allclose(M, M.T) and (M.to_numpy() > 0.3).all()
+
+
+def test_supervised_phase1_task():
+    from trimodal.openset import supervised as S
+    X, t = _toy(sep=3.0)
+    split = {d: s for d, s in zip(range(1, 11), ["train"] * 2 + ["val"] + ["test"] + ["train"] * 3 + ["val", "test", "train"])}
+    t = t.assign(split=t["day"].map(split), days_until=np.clip(6 - t["day"], 0, None).astype(float))
+    r = S.classify(X, t)
+    m = S.class_metrics(r["days"], r["threshold"])
+    assert m["n_days"] == 6 and m["n_traj"] == 6 and m["day_auc"] > 0.9
+    g = S.regress(X, t)
+    rm = S.reg_metrics(g["days"])
+    assert rm["n_days"] == 6 and np.isfinite(rm["day_mae"])
+    lo, hi = S.bootstrap_day_auc(r["days"], n_boot=200)
+    assert lo <= m["day_auc"] <= hi + 1e-9
