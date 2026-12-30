@@ -130,11 +130,20 @@ def extract(encoder: Encoder, table: pd.DataFrame, data_root: Path, batch_size: 
     return np.concatenate(chunks).astype(np.float32)
 
 
-def prompts() -> pd.DataFrame:
+def prompts(fruits=None, names: dict | None = None) -> pd.DataFrame:
     """Every template x state word x produce, with the produce and the state ('fresh' / 'spoiled')."""
-    rows = [{"fruit": f, "state": st, "prompt": t.format(state=w, produce=PRODUCE_NAMES[f])}
-            for f in FRUITS for st, words in STATES.items() for w in words for t in TEMPLATES]
+    fruits = FRUITS if fruits is None else list(fruits)
+    names = {**PRODUCE_NAMES, **(names or {})}
+    rows = [{"fruit": f, "state": st, "prompt": t.format(state=w, produce=names.get(f, f.replace("_", " ").lower()))}
+            for f in fruits for st, words in STATES.items() for w in words for t in TEMPLATES]
     return pd.DataFrame(rows)
+
+
+def text_dict(encoder: "Encoder", fruits, names: dict | None = None) -> dict:
+    """CLIP prompt features for ``zero_shot``: {'prompt', 'fruit', 'state', 'feats'}."""
+    p = prompts(fruits, names)
+    return {"prompt": p["prompt"].to_numpy(), "fruit": p["fruit"].to_numpy(), "state": p["state"].to_numpy(),
+            "feats": encoder.encode_text(list(p["prompt"])).astype(np.float32)}
 
 
 def save(out: Path, name: str, modality: str, feats: np.ndarray, table: pd.DataFrame) -> None:

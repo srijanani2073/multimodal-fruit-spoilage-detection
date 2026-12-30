@@ -198,3 +198,38 @@ def test_supervised_phase1_task():
     assert rm["n_days"] == 6 and np.isfinite(rm["day_mae"])
     lo, hi = S.bootstrap_day_auc(r["days"], n_boot=200)
     assert lo <= m["day_auc"] <= hi + 1e-9
+
+
+def test_external_tables(tmp_path):
+    from PIL import Image
+    from trimodal.openset import external as E
+
+    def img(p):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (20, 20)).save(p)
+    for f in ("Apple", "Banana"):
+        for st in ("Fresh", "Rotten", "Formalin-mixed"):
+            for k in range(4):
+                img(tmp_path / "fruitvision" / "Fruits Original" / f / st / f"{k}.jpg")
+    for d in (1, 2):
+        for mat, cond in (("MATURED", "HEALTHY"), ("MATURED", "30CM DROP"), ("IMMATURE", "CHILLING INJURED")):
+            for k in range(3):
+                img(tmp_path / "guava" / "DIGITAL PHOTOS" / f"DAY {d}" / mat / cond / f"{k}.jpg")
+    for k in range(2):
+        img(tmp_path / "guava" / "DIGITAL PHOTOS" / "DISEASED" / f"{k}.jpg")
+    fv = E.fruitvision_table(tmp_path, max_per_class=3)
+    assert set(fv["cls"]) == {"Apple/not_spoiled", "Apple/spoiled", "Banana/not_spoiled", "Banana/spoiled"}
+    assert (fv.groupby("cls").size() == 3).all() and fv["date"].is_unique
+    gv = E.guava_table(tmp_path, max_per_class=None)
+    assert set(gv["cls"]) == {"Guava/healthy", "Guava/drop_30cm", "Guava/chilling_injury", "Guava/diseased"}
+    assert set(gv.loc[gv["condition"] == "healthy", "label"]) == {"not_spoiled"}
+    assert (tmp_path / gv["path"].iloc[0]).is_file()
+    assert E.fruitvision_table(tmp_path / "missing").empty
+
+
+def test_prompts_for_new_produce():
+    from trimodal.openset import features as F
+    p = F.prompts(["Apple", "Indian_Gooseberry"])
+    assert set(p["fruit"]) == {"Apple", "Indian_Gooseberry"}
+    assert p["prompt"].str.contains("apple").any() and p["prompt"].str.contains("Indian gooseberry").any()
+    assert len(F.prompts()) == 6 * 2 * 3 * len(F.TEMPLATES)
